@@ -138,7 +138,7 @@ class ContentsSavingProvider extends WebSocketProvider {
       contents: options.drive,
       actions: {
         saveAs: (path, originalPath) => this.saveExternalChangeAs(path, originalPath),
-        overwrite: path => this.saveSnapshot(path)
+        overwrite: path => this.writeRoomSnapshot(path, true)
       },
       showNotice: (notice, beforeSave, createNotice) =>
         ExternalChangeNoticePresenter.forDocument({
@@ -234,6 +234,24 @@ class ContentsSavingProvider extends WebSocketProvider {
     }
   }
 
+  async writeRoomSnapshot(path, recover = false) {
+    const roomId = this.getRoomId();
+    if (!roomId) {
+      throw new Error('Reopen the document before saving.');
+    }
+    const baseUrl = this.serverSettings.baseUrl.replace(/\/+$/, '');
+    const url = `${baseUrl}/api/collaboration/save/${encodeURIComponent(roomId)}`;
+    const response = await ServerConnection.makeRequest(url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, content: this.options.model.getSource(), recover })
+    }, this.serverSettings);
+    if (!response.ok) {
+      throw await ServerConnection.ResponseError.create(response);
+    }
+    return response.status === 204 ? {} : response.json();
+  }
+
   save() {
     const save = this.pendingSave.then(async () => {
       this.checkExternalChange();
@@ -242,22 +260,10 @@ class ContentsSavingProvider extends WebSocketProvider {
       if (this.isDisposed) {
         throw new Error('Reopen the document before saving.');
       }
-      const roomId = this.getRoomId();
-      if (!roomId) {
-        throw new Error('Reopen the document before saving.');
-      }
-      const baseUrl = this.serverSettings.baseUrl.replace(/\/+$/, '');
-      const url = `${baseUrl}/api/collaboration/save/${encodeURIComponent(roomId)}`;
-      const response = await ServerConnection.makeRequest(url, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          path: this.savePath,
-          content: this.options.model.getSource()
-        })
-      }, this.serverSettings);
-      if (!response.ok) {
-        throw await ServerConnection.ResponseError.create(response);
+      const { hash } = await this.writeRoomSnapshot(this.savePath);
+      if (typeof hash === 'string' && !this.isDisposed && this.state.get('hash') !== hash) {
+        // JupyterLab uses this shared value to refresh each peer's disk baseline.
+        this.options.model.transact(() => this.state.set('hash', hash), false);
       }
     });
     // A failed save must not prevent subsequent attempts.

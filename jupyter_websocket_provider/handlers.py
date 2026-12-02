@@ -197,37 +197,49 @@ class DocumentSaveHandler(APIHandler):
             raise HTTPError(400, "Expected a document path and content")
 
         path = await check_path(self, body["path"])
+        recover = body.get("recover") is True
         manager = self.contents_manager
+        saved_hash = None
         async with disk_lock(self.settings, path):
-            self._check_room(key, path)
-            exists = await ensure_async(manager.file_exists(path))
-            self._check_room(key, path)
-            if not exists:
-                raise HTTPError(409, "The file no longer exists at this path.")
-
-            if isinstance(manager, FileContentsManager):
-                current_hash = await read_disk_hash(manager, path)
-                retire_changed_rooms(self.rooms, path, current_hash)
+            if recover:
+                # This is an explicit overwrite from the recovery notice.
+                if key in self.rooms:
+                    raise HTTPError(409, "The document session is still active. Save it normally.")
+            else:
                 self._check_room(key, path)
+                exists = await ensure_async(manager.file_exists(path))
+                self._check_room(key, path)
+                if not exists:
+                    raise HTTPError(409, "The file no longer exists at this path.")
+                if isinstance(manager, FileContentsManager):
+                    current_hash = await read_disk_hash(manager, path)
+                    retire_changed_rooms(self.rooms, path, current_hash)
+                    self._check_room(key, path)
 
             await ensure_async(manager.save({
                 "format": key[0],
                 "type": key[1],
                 "content": body["content"],
             }, path))
+            identity = None
             if isinstance(manager, FileContentsManager):
                 try:
                     saved_hash = await read_disk_hash(manager, path)
                     identity = await read_file_identity(Path(manager.root_dir), path)
                 except Exception:
                     self.log.warning("Could not record the disk hash for %r", path, exc_info=True)
-                else:
-                    for room in self.rooms.values():
-                        if room.path == path:
-                            room.disk_hash = saved_hash
-                            room.file_identity = identity
-        self.set_status(204)
-        self.finish()
+            for room_key, room in list(self.rooms.items()):
+                if room.path != path:
+                    continue
+                if recover and (saved_hash is None or room.disk_hash != saved_hash):
+                    retire_room(
+                        self.rooms, room_key, DOCUMENT_CHANGED_CODE,
+                        "A collaborator saved a recovered version.",
+                    )
+                elif saved_hash is not None:
+                    room.disk_hash = saved_hash
+                    room.file_identity = identity
+        self.finish({"hash": saved_hash})
 
     def _check_room(self, key: tuple[str, ...], path: str):
         room = self.rooms.get(key)

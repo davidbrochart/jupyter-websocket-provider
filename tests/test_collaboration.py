@@ -127,12 +127,12 @@ class CollaborationServer:
         await socket.write_message("initialized")
         assert await socket.read_message() == EMPTY_SYNC_REPLY
 
-    async def save(self, file_id, path=None):
+    async def save(self, file_id, path=None, *, content="edited", recover=False):
         room = quote(f"text:file:{file_id}", safe="")
         return await self.http_client.fetch(
             f"{self.base_url}/api/collaboration/save/{room}",
             method="PUT",
-            body=json.dumps({"path": path or self.path, "content": "edited"}),
+            body=json.dumps({"path": path or self.path, "content": content, "recover": recover}),
             raise_error=False,
         )
 
@@ -209,7 +209,7 @@ async def test_terminal_rename_keeps_room_and_updates_both_clients(collaboration
     assert sum(notice.get("publish", False) for notice in notices) == 1
     assert await collaboration.session("renamed.txt") == file_id
     assert (await collaboration.save(file_id)).code == 409
-    assert (await collaboration.save(file_id, "renamed.txt")).code == 204
+    assert (await collaboration.save(file_id, "renamed.txt")).code == 200
     assert destination.read_text(encoding="utf-8") == "edited"
     assert not collaboration.file.exists()
 
@@ -217,7 +217,11 @@ async def test_terminal_rename_keeps_room_and_updates_both_clients(collaboration
 async def test_disk_content_change_expires_id_but_collaborative_save_keeps_it(collaboration):
     file_id, socket = await collaboration.initialize_room()
     await collaboration.watcher_ready.wait()
-    assert (await collaboration.save(file_id)).code == 204
+    saved = await collaboration.save(file_id)
+    assert saved.code == 200
+    saved_hash = json.loads(saved.body)["hash"]
+    assert saved_hash == collaboration.extension.rooms[("text", "file", file_id)].disk_hash
+    assert saved_hash
     await collaboration.watcher_batch_processed.wait()
     assert await collaboration.session() == file_id
     assert collaboration.file.read_text(encoding="utf-8") == "edited"
@@ -247,3 +251,35 @@ async def test_terminal_delete_retires_room_and_blocks_old_saves(collaboration):
     assert await collaboration.session() != file_id
     assert (await collaboration.save(file_id)).code == 409
     assert collaboration.file.read_text(encoding="utf-8") == "replacement"
+
+
+async def test_recover_original_after_another_client_loads_from_disk(collaboration):
+    old_id, first = await collaboration.initialize_room()
+    second = await collaboration.connect(old_id)
+    await second.write_message(b"peer sync", binary=True)
+    assert await first.read_message() == b"peer sync"
+    await collaboration.watcher_ready.wait()
+    collaboration.file.write_text("external edit", encoding="utf-8")
+    for socket in (first, second):
+        assert await socket.read_message() is None
+        assert socket.close_code == DOCUMENT_CHANGED_CODE
+
+    disk_id = await collaboration.session()
+    disk_view = await collaboration.connect(disk_id)
+    assert json.loads(await disk_view.read_message())["content"] == "external edit"
+    await collaboration.acknowledge_initialization(disk_view)
+    assert (await collaboration.save(old_id, content="recovered edits")).code == 409
+    collaboration.watcher_batch_processed = Event()
+    result = await collaboration.save(old_id, content="recovered edits", recover=True)
+    assert result.code == 200
+    assert await disk_view.read_message() is None
+    assert disk_view.close_code == DOCUMENT_CHANGED_CODE
+
+    recovered_id = await collaboration.session()
+    assert recovered_id not in {old_id, disk_id}
+    recovered_view = await collaboration.connect(recovered_id)
+    assert json.loads(await recovered_view.read_message())["content"] == "recovered edits"
+    await collaboration.acknowledge_initialization(recovered_view)
+    await collaboration.watcher_batch_processed.wait()
+    assert await collaboration.session() == recovered_id
+    assert collaboration.file.read_text(encoding="utf-8") == "recovered edits"
