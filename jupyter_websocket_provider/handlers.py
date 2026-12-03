@@ -29,6 +29,10 @@ DOCUMENT_DELETED_CODE = 4409
 DOCUMENT_CHANGED_CODE = 4410
 
 
+def contents_type(file_type: str) -> str:
+    return file_type if file_type == "notebook" else "file"
+
+
 def find_room_key(
     rooms: dict[tuple[str, ...], Room], document_format: tuple[str, ...], path: str
 ) -> tuple[str, ...] | None:
@@ -136,12 +140,12 @@ class DocumentSessionHandler(APIHandler):
         if not isinstance(body, dict):
             raise HTTPError(400, "Expected a document type and format")
         file_format, file_type = body.get("format"), body.get("type")
-        if (file_format, file_type) not in DOCUMENT_FORMATS:
+        if not isinstance(file_type, str) or (file_format, contents_type(file_type)) not in DOCUMENT_FORMATS:
             raise HTTPError(400, "Unsupported document type or format")
         model = await ensure_async(
-            self.contents_manager.get(path, content=False, type=file_type)
+            self.contents_manager.get(path, content=False, type=contents_type(file_type))
         )
-        if model["type"] != file_type:
+        if model["type"] != contents_type(file_type):
             raise HTTPError(400, "Unexpected document type")
         group = await get_task_group(self)
         key = find_room_key(self.rooms, (file_format, file_type), path)
@@ -190,7 +194,7 @@ class DocumentSaveHandler(APIHandler):
     @authorized(action="write")
     async def put(self, room_id: str):
         key = tuple(room_id.split(":", 2))
-        if len(key) != 3 or key[:2] not in DOCUMENT_FORMATS:
+        if len(key) != 3 or (key[0], contents_type(key[1])) not in DOCUMENT_FORMATS:
             raise HTTPError(400, "Invalid collaboration room ID")
         body = self.get_json_body()
         if not isinstance(body, dict) or not isinstance(body.get("path"), str) or "content" not in body:
@@ -218,7 +222,7 @@ class DocumentSaveHandler(APIHandler):
 
             await ensure_async(manager.save({
                 "format": key[0],
-                "type": key[1],
+                "type": contents_type(key[1]),
                 "content": body["content"],
             }, path))
             identity = None
@@ -270,7 +274,7 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
             self.room_key = (room_id,)
             return await WebSocketHandler.get(self, room_id)
         parts = room_id.split(":", 2)
-        if len(parts) != 3 or tuple(parts[:2]) not in DOCUMENT_FORMATS:
+        if len(parts) != 3 or (parts[0], contents_type(parts[1])) not in DOCUMENT_FORMATS:
             raise HTTPError(400, "Invalid collaboration room ID")
         self.file_format, self.file_type, file_id = parts
         self.room_key = (self.file_format, self.file_type, file_id)
@@ -344,7 +348,7 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
         async with disk_lock(self.settings, path):
             model = await ensure_async(
                 manager.get(
-                    path, content=True, type=self.file_type, format=self.file_format,
+                    path, content=True, type=contents_type(self.file_type), format=self.file_format,
                     require_hash=isinstance(manager, FileContentsManager),
                 )
             )

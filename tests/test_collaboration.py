@@ -100,16 +100,16 @@ class CollaborationServer:
         await self.extension.stop_extension()
         await self.http_server.close_all_connections()
 
-    async def session(self, path=None):
+    async def session(self, path=None, file_type="file"):
         response = await self.http_client.fetch(
             f"{self.base_url}/api/collaboration/session/{quote(path or self.path, safe='')}",
             method="PUT",
-            body=json.dumps({"type": "file", "format": "text"}),
+            body=json.dumps({"type": file_type, "format": "text"}),
         )
         return json.loads(response.body)["fileId"]
 
-    async def connect(self, file_id):
-        url = f"{self.base_url}/api/collaboration/room/text:file:{file_id}"
+    async def connect(self, file_id, file_type="file"):
+        url = f"{self.base_url}/api/collaboration/room/text:{file_type}:{file_id}"
         socket = await websocket_connect(url.replace("http://", "ws://", 1))
         self.sockets.append(socket)
         return socket
@@ -127,8 +127,8 @@ class CollaborationServer:
         await socket.write_message("initialized")
         assert await socket.read_message() == EMPTY_SYNC_REPLY
 
-    async def save(self, file_id, path=None, *, content="edited", recover=False):
-        room = quote(f"text:file:{file_id}", safe="")
+    async def save(self, file_id, path=None, *, content="edited", recover=False, file_type="file"):
+        room = quote(f"text:{file_type}:{file_id}", safe="")
         return await self.http_client.fetch(
             f"{self.base_url}/api/collaboration/save/{room}",
             method="PUT",
@@ -283,3 +283,12 @@ async def test_recover_original_after_another_client_loads_from_disk(collaborati
     await collaboration.watcher_batch_processed.wait()
     assert await collaboration.session() == recovered_id
     assert collaboration.file.read_text(encoding="utf-8") == "recovered edits"
+
+
+async def test_custom_document_type_is_stored_as_file(collaboration):
+    file_id = await collaboration.session(file_type="custom")
+    socket = await collaboration.connect(file_id, file_type="custom")
+    assert json.loads(await socket.read_message())["content"] == "hello"
+    await collaboration.acknowledge_initialization(socket)
+    assert (await collaboration.save(file_id, file_type="custom")).code == 200
+    assert collaboration.file.read_text(encoding="utf-8") == "edited"
