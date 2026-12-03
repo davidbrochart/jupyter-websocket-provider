@@ -251,6 +251,7 @@ class DocumentSaveHandler(APIHandler):
 
 class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
     auth_resource = "contents"
+    max_message_size = 1024 * 1024 * 1024
 
     def initialize(self, rooms: dict[tuple[str, ...], Room]):
         self.rooms = rooms
