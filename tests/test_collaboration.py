@@ -23,6 +23,7 @@ from jupyter_websocket_provider.handlers import (
     CollaborationWebSocketHandler,
     DocumentSaveHandler,
     DocumentSessionHandler,
+    RoomConnection,
 )
 
 
@@ -190,6 +191,53 @@ async def test_waiting_client_takes_over_after_initializer_timeout(collaboration
     assert json.loads(await second.read_message())["type"] == "initialize"
     await collaboration.acknowledge_initialization(second)
     assert await collaboration.session() == file_id
+
+
+@pytest.mark.parametrize("in_process_first", [True, False])
+async def test_in_process_connection_shares_room_with_websocket(collaboration, in_process_first):
+    file_id = await collaboration.session()
+    key = ("text", "file", file_id)
+    received = []
+
+    async def receive(message):
+        received.append(message)
+
+    server = collaboration.serverapp
+    peer = RoomConnection(
+        collaboration.extension.rooms, key, server.contents_manager,
+        server.web_app.settings, collaboration.extension.log,
+        receive, lambda code, reason: None,
+    )
+    try:
+        if in_process_first:
+            await peer.open()
+            assert json.loads(received.pop())["content"] == "hello"
+            await peer.on_message("initialized")
+            assert received.pop() == EMPTY_SYNC_REPLY
+            browser = await collaboration.connect(file_id)
+        else:
+            browser = await collaboration.connect(file_id)
+            assert json.loads(await browser.read_message())["content"] == "hello"
+            await collaboration.acknowledge_initialization(browser)
+            await peer.open()
+        assert not received
+
+        # A browser frame also proves that the WebSocket has joined the relay.
+        await browser.write_message(b"browser update", binary=True)
+        with fail_after(2):
+            while not received:
+                await sleep(0.01)
+        assert received == [b"browser update"]
+        await peer.on_message(b"in-process update")
+        assert await browser.read_message() == b"in-process update"
+        browser.close()
+        with fail_after(2):
+            while len(collaboration.extension.rooms[key].clients) != 1:
+                await sleep(0.01)
+        assert await collaboration.session() == file_id
+    finally:
+        peer.on_close()
+    assert key not in collaboration.extension.rooms
 
 
 @pytest.mark.parametrize("hide_move_destination", [False, True])
