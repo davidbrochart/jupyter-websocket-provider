@@ -69,7 +69,7 @@ With pip 25.1 or newer, install the test dependencies and run pytest from the
 repository root.
 
 ```sh
-python -m pip install --group test -e .
+python -m pip install --group test -e '.[execution]'
 python -m pytest tests
 ```
 

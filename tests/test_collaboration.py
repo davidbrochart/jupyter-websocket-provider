@@ -105,12 +105,15 @@ class CollaborationServer:
         response = await self.http_client.fetch(
             f"{self.base_url}/api/collaboration/session/{quote(path or self.path, safe='')}",
             method="PUT",
-            body=json.dumps({"type": file_type, "format": "text"}),
+            body=json.dumps({
+                "type": file_type, "format": "json" if file_type == "notebook" else "text",
+            }),
         )
         return json.loads(response.body)["fileId"]
 
     async def connect(self, file_id, file_type="file"):
-        url = f"{self.base_url}/api/collaboration/room/text:{file_type}:{file_id}"
+        file_format = "json" if file_type == "notebook" else "text"
+        url = f"{self.base_url}/api/collaboration/room/{file_format}:{file_type}:{file_id}"
         socket = await websocket_connect(url.replace("http://", "ws://", 1))
         self.sockets.append(socket)
         return socket
@@ -340,3 +343,77 @@ async def test_custom_document_type_is_stored_as_file(collaboration):
     await collaboration.acknowledge_initialization(socket)
     assert (await collaboration.save(file_id, file_type="custom")).code == 200
     assert collaboration.file.read_text(encoding="utf-8") == "edited"
+
+
+@pytest.mark.parametrize("peer_first", [False, True])
+async def test_notebook_peer_synchronizes_live_cells(collaboration, peer_first):
+    pytest.importorskip("jupyter_ydoc")
+    from jupyter_ydoc import YNotebook
+    from pycrdt import Map, Text, create_sync_message, create_update_message, handle_sync_message
+
+    from jupyter_websocket_provider.notebook_peer import NotebookPeer
+
+    path = "live.ipynb"
+    (collaboration.root / path).write_text(json.dumps({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [{
+            "id": "cell-1", "cell_type": "code", "source": "print('disk')",
+            "metadata": {}, "execution_count": None, "outputs": [],
+        }],
+    }), encoding="utf-8")
+    file_id = await collaboration.session(path, file_type="notebook")
+    server = collaboration.serverapp
+    extension = collaboration.extension
+    peer = NotebookPeer(
+        extension.rooms, ("json", "notebook", file_id),
+        server.contents_manager, server.web_app.settings, extension.log,
+    )
+    browser = YNotebook()
+    try:
+        if peer_first:
+            await peer.open()
+            assert peer.notebook.get_cell(0)["source"] == "print('disk')"
+            socket = await collaboration.connect(file_id, file_type="notebook")
+            await socket.write_message(create_sync_message(browser.ydoc), binary=True)
+            handle_sync_message((await socket.read_message())[1:], browser.ydoc)
+            assert browser.get_cell(0)["source"] == "print('disk')"
+            previous = browser.ydoc.get_state()
+            browser.set_cell(0, source="print('unsaved')")
+            await socket.write_message(create_update_message(browser.ydoc.get_update(previous)), binary=True)
+            while peer.notebook.get_cell(0)["source"] != "print('unsaved')":
+                await sleep(0.01)
+        else:
+            socket = await collaboration.connect(file_id, file_type="notebook")
+            initial = json.loads(await socket.read_message())
+            await collaboration.acknowledge_initialization(socket)
+            browser.source = initial["content"]
+            browser.path = initial["path"]
+            browser.set_cell(0, source="print('unsaved')")
+            async with create_task_group() as tasks:
+                tasks.start_soon(peer.open)
+                reply = handle_sync_message((await socket.read_message())[1:], browser.ydoc)
+                assert reply is not None
+                await socket.write_message(reply, binary=True)
+
+        assert peer.notebook.get_cell(0)["source"] == "print('unsaved')"
+        assert peer.notebook.path == path
+
+        def apply_output(notebook):
+            cell = notebook.ycells[0]
+            cell["execution_count"] = 1
+            cell["outputs"].append(Map({
+                "output_type": "stream", "name": "stdout", "text": Text("unsaved\n"),
+            }))
+
+        await peer.update(apply_output)
+        handle_sync_message((await socket.read_message())[1:], browser.ydoc)
+        cell = browser.get_cell(0)
+        assert cell["source"] == "print('unsaved')"
+        assert cell["execution_count"] == 1
+        assert cell["outputs"] == [{
+            "output_type": "stream", "name": "stdout", "text": "unsaved\n",
+        }]
+    finally:
+        peer.close()

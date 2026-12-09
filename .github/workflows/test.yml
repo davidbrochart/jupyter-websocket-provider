@@ -27,6 +27,6 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install 'pip>=25.1'
-          python -m pip install --group test -e .
+          python -m pip install --group test -e '.[execution]'
       - name: Run tests
         run: python -m pytest -v --color=yes tests
