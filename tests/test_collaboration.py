@@ -156,7 +156,7 @@ async def collaboration(tmp_path, monkeypatch):
     async with create_task_group() as tasks:
         tasks.start_soon(server.extension._start_jupyter_server_extension, server.serverapp)
         try:
-            with fail_after(10):
+            with fail_after(30):
                 yield server
         finally:
             with CancelScope(shield=True):
@@ -417,3 +417,97 @@ async def test_notebook_peer_synchronizes_live_cells(collaboration, peer_first):
         }]
     finally:
         peer.close()
+
+
+async def test_kernel_executes_live_notebook_after_browser_disconnects(collaboration):
+    pytest.importorskip("ipykernel")
+    pytest.importorskip("jupyter_ydoc")
+    from jupyter_server.services.kernels.kernelmanager import AsyncMappingKernelManager
+    from jupyter_server.services.sessions.sessionmanager import SessionManager
+    from jupyter_ydoc import YNotebook
+    from pycrdt import create_sync_message, handle_sync_message
+
+    path = "kernel.ipynb"
+    (collaboration.root / path).write_text(json.dumps({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [{
+            "id": "cell-1", "cell_type": "code", "source": "print('saved source')",
+            "metadata": {}, "execution_count": None, "outputs": [],
+        }],
+    }), encoding="utf-8")
+    gate = collaboration.root / "browser-disconnected"
+    file_id = await collaboration.session(path, file_type="notebook")
+    socket = await collaboration.connect(file_id, file_type="notebook")
+    initial = json.loads(await socket.read_message())
+    await collaboration.acknowledge_initialization(socket)
+    browser = YNotebook()
+    browser.source = initial["content"]
+    source = (
+        "from pathlib import Path\n"
+        "from time import sleep\n"
+        f"while not Path({str(gate)!r}).exists():\n"
+        "    sleep(0.01)\n"
+        "print('unsaved source')"
+    )
+    browser.set_cell(0, source=source)
+
+    server = collaboration.serverapp
+    server.kernel_manager = AsyncMappingKernelManager(
+        root_dir=str(collaboration.root), connection_dir=str(collaboration.root),
+    )
+    server.session_manager = SessionManager(
+        kernel_manager=server.kernel_manager, contents_manager=server.contents_manager,
+    )
+    session = await server.session_manager.create_session(
+        path=path, name=path, type="notebook", kernel_name="python3",
+    )
+    key = ("json", "notebook", file_id)
+
+    async def attach(*, task_status):
+        async with collaboration.extension.notebook_execution(key) as execution:
+            task_status.started(execution)
+            await execution.closed.wait()
+
+    try:
+        # Attach while the browser is still available to answer Yjs sync.
+        async with create_task_group() as tasks:
+            async def answer_initial_sync():
+                reply = handle_sync_message((await socket.read_message())[1:], browser.ydoc)
+                assert reply is not None
+                await socket.write_message(reply, binary=True)
+
+            tasks.start_soon(answer_initial_sync)
+            execution = await tasks.start(attach)
+            assert execution.peer.notebook.get_cell(0)["source"] == source
+
+            async def run_cell():
+                reply = await execution.run_cell("cell-1")
+                assert reply["status"] == "ok"
+
+            async with create_task_group() as run:
+                run.start_soon(run_cell)
+                handle_sync_message((await socket.read_message())[1:], browser.ydoc)
+                assert browser.ycells[0]["execution_state"] == "running"
+                socket.close()
+                while len(collaboration.extension.rooms[key].clients) != 1:
+                    await sleep(0.01)
+                gate.touch()
+
+            returning = await collaboration.connect(file_id, file_type="notebook")
+            reopened = YNotebook()
+            await returning.write_message(create_sync_message(reopened.ydoc), binary=True)
+            handle_sync_message((await returning.read_message())[1:], reopened.ydoc)
+            cell = reopened.get_cell(0)
+            assert cell["source"] == source
+            assert cell["execution_count"] == 1
+            assert cell["outputs"] == [
+                {"output_type": "stream", "name": "stdout", "text": "unsaved source\n"}
+            ]
+            returning.close()
+            await server.session_manager.delete_session(session["id"])
+    finally:
+        with CancelScope(shield=True):
+            await server.kernel_manager.shutdown_all()
+    assert key not in collaboration.extension.rooms

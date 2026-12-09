@@ -39,6 +39,20 @@ class WebSocketProviderExtension(ExtensionApp):
             (r"/api/collaboration/save/(.+)", DocumentSaveHandler, options),
         ])
 
+    def notebook_execution(self, room_key: tuple[str, ...]):
+        """Create an execution attachment for a reserved or active notebook room."""
+        from .execution import attach_execution
+        from .notebook_peer import NotebookPeer
+
+        room = self.rooms.get(room_key)
+        if room is None or room.path is None:
+            raise KeyError("Notebook room no longer exists")
+        server = self.serverapp
+        peer = NotebookPeer(
+            self.rooms, room_key, server.contents_manager, server.web_app.settings, self.log,
+        )
+        return attach_execution(server, peer, room.path)
+
     async def _start_jupyter_server_extension(self, serverapp):
         settings = serverapp.web_app.settings
         manager = serverapp.contents_manager
