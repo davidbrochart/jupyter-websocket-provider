@@ -63,6 +63,15 @@ To rebuild the prebuilt frontend after editing its source, install the Python
 `jupyter-builder` package, run `npm install && npm run build`, then reinstall
 the Python package.
 
+## Server-side execution
+
+Install with `pip install 'jupyter-websocket-provider[execution]'` to enable
+`POST /api/kernels/{kernel_id}/execute`. The endpoint accepts a notebook room
+ID and an ordered list of cell IDs and source hashes. A successful response
+means the batch was queued. Outputs arrive over the existing collaboration
+connection. See [JEP #158](https://github.com/jupyter/enhancement-proposals/pull/158)
+for the request format and optional client sequencing.
+
 ## Tests
 
 With pip 25.1 or newer, install the test dependencies and run pytest from the

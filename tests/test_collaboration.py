@@ -16,6 +16,7 @@ from tornado.websocket import websocket_connect
 from watchfiles import Change, awatch
 
 from jupyter_websocket_provider import WebSocketProviderExtension
+from jupyter_websocket_provider.execution_api import ExecutionHandler
 from jupyter_websocket_provider.handlers import (
     DOCUMENT_CHANGED_CODE,
     DOCUMENT_DELETED_CODE,
@@ -40,6 +41,10 @@ class Session(LocalRequest, DocumentSessionHandler):
 
 class Save(LocalRequest, DocumentSaveHandler):
     put = unwrap(DocumentSaveHandler.put)
+
+
+class Execute(LocalRequest, ExecutionHandler):
+    post = unwrap(ExecutionHandler.post)
 
 
 class Socket(LocalRequest, CollaborationWebSocketHandler):
@@ -69,6 +74,7 @@ class CollaborationServer:
             DocumentSessionHandler: Session,
             DocumentSaveHandler: Save,
             CollaborationWebSocketHandler: Socket,
+            ExecutionHandler: Execute,
         }
         app.add_handlers(r".*", [
             (route, handlers[handler], options)
@@ -100,6 +106,8 @@ class CollaborationServer:
         self.http_server.stop()
         await self.extension.stop_extension()
         await self.http_server.close_all_connections()
+        if hasattr(self.serverapp, "session_manager"):
+            self.serverapp.session_manager.close()
 
     async def session(self, path=None, file_type="file"):
         response = await self.http_client.fetch(
@@ -449,9 +457,11 @@ async def test_kernel_executes_live_notebook_after_browser_disconnects(collabora
         "from time import sleep\n"
         f"while not Path({str(gate)!r}).exists():\n"
         "    sleep(0.01)\n"
-        "print('unsaved source')"
+        "print('unsaved source', flush=True)\n"
+        "print('second chunk', flush=True)"
     )
     browser.set_cell(0, source=source)
+    browser.dirty = False
 
     server = collaboration.serverapp
     server.kernel_manager = AsyncMappingKernelManager(
@@ -490,6 +500,7 @@ async def test_kernel_executes_live_notebook_after_browser_disconnects(collabora
                 run.start_soon(run_cell)
                 handle_sync_message((await socket.read_message())[1:], browser.ydoc)
                 assert browser.ycells[0]["execution_state"] == "running"
+                assert browser.dirty is True
                 socket.close()
                 while len(collaboration.extension.rooms[key].clients) != 1:
                     await sleep(0.01)
@@ -503,7 +514,11 @@ async def test_kernel_executes_live_notebook_after_browser_disconnects(collabora
             assert cell["source"] == source
             assert cell["execution_count"] == 1
             assert cell["outputs"] == [
-                {"output_type": "stream", "name": "stdout", "text": "unsaved source\n"}
+                {
+                    "output_type": "stream",
+                    "name": "stdout",
+                    "text": "unsaved source\nsecond chunk\n",
+                }
             ]
             returning.close()
             await server.session_manager.delete_session(session["id"])
@@ -511,3 +526,148 @@ async def test_kernel_executes_live_notebook_after_browser_disconnects(collabora
         with CancelScope(shield=True):
             await server.kernel_manager.shutdown_all()
     assert key not in collaboration.extension.rooms
+
+
+async def test_execute_endpoint_validates_and_orders_whole_batches(collaboration):
+    pytest.importorskip("ipykernel")
+    pytest.importorskip("jupyter_ydoc")
+    from jupyter_server.services.kernels.kernelmanager import AsyncMappingKernelManager
+    from jupyter_server.services.sessions.sessionmanager import SessionManager
+    from jupyter_ydoc import YNotebook
+    from pycrdt import handle_sync_message
+
+    from jupyter_websocket_provider.execution_api import source_hash
+
+    path = "batch.ipynb"
+    sources = {"first": "value = 41", "second": "print(value + 1)"}
+    (collaboration.root / path).write_text(json.dumps({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "id": cell_id, "cell_type": "code", "source": source, "metadata": {},
+                "execution_count": None, "outputs": [],
+            }
+            for cell_id, source in sources.items()
+        ],
+    }), encoding="utf-8")
+    file_id = await collaboration.session(path, file_type="notebook")
+    document_id = f"json:notebook:{file_id}"
+    browser_socket = await collaboration.connect(file_id, file_type="notebook")
+    initial = json.loads(await browser_socket.read_message())
+    await collaboration.acknowledge_initialization(browser_socket)
+    browser = YNotebook()
+    browser.source = initial["content"]
+    # The validated hash must refer to the current Yjs state, including unsaved edits.
+    sources["first"] = "value = 99"
+    browser.set_cell(0, source=sources["first"])
+
+    server = collaboration.serverapp
+    server.kernel_manager = AsyncMappingKernelManager(
+        root_dir=str(collaboration.root), connection_dir=str(collaboration.root),
+    )
+    server.session_manager = SessionManager(
+        kernel_manager=server.kernel_manager, contents_manager=server.contents_manager,
+    )
+    server.web_app.settings["session_manager"] = server.session_manager
+    session = await server.session_manager.create_session(
+        path=path, name=path, type="notebook", kernel_name="python3",
+    )
+    kernel_id = session["kernel"]["id"]
+
+    async def execute(cells, sequence, client_id="browser"):
+        return await collaboration.http_client.fetch(
+            f"{collaboration.base_url}/api/kernels/{kernel_id}/execute",
+            method="POST",
+            body=json.dumps({
+                "document_id": document_id, "cells": cells, "client_id": client_id,
+                "sequence": sequence,
+            }),
+            raise_error=False,
+        )
+
+    check_batch_clear = Event()
+    batch_cleared = Event()
+
+    async def receive_updates():
+        while (message := await browser_socket.read_message()) is not None:
+            reply = handle_sync_message(message[1:], browser.ydoc)
+            if reply is not None:
+                await browser_socket.write_message(reply, binary=True)
+            if (
+                check_batch_clear.is_set() and not batch_cleared.is_set()
+                and browser.ycells[0].get("execution_state") == "running"
+            ):
+                assert browser.get_cell(0)["execution_count"] is None
+                assert browser.get_cell(1)["execution_count"] is None
+                assert browser.get_cell(1)["outputs"] == []
+                batch_cleared.set()
+
+    def cell_request(cell_id):
+        return {"cell_id": cell_id, "source_hash": source_hash(sources[cell_id])}
+
+    try:
+        async with create_task_group() as tasks:
+            tasks.start_soon(receive_updates)
+            stale = await execute(
+                [cell_request("first"), {"cell_id": "second", "source_hash": "0"}], 0,
+            )
+            assert stale.code == 409
+            assert json.loads(stale.body) == {"error": "source_mismatch", "cell_id": "second"}
+            assert browser.get_cell(0)["execution_count"] is None
+
+            second_accepted = Event()
+
+            async def submit_second():
+                response = await execute([cell_request("second")], 2)
+                assert response.code == 200
+                second_accepted.set()
+
+            tasks.start_soon(submit_second)
+            await sleep(0.05)
+            assert not second_accepted.is_set()
+            accepted = await execute([cell_request("first")], 1)
+            assert accepted.code == 200
+            await second_accepted.wait()
+
+            while browser.ycells[1]["execution_count"] is None:
+                await sleep(0.01)
+            assert browser.get_cell(0)["execution_count"] == 1
+            assert browser.get_cell(1)["execution_count"] == 2
+            assert browser.get_cell(1)["outputs"] == [
+                {"output_type": "stream", "name": "stdout", "text": "100\n"}
+            ]
+            check_batch_clear.set()
+            assert (await execute([cell_request("first"), cell_request("second")], 3)).code == 200
+            while browser.ycells[1]["execution_count"] != 4:
+                await sleep(0.01)
+            assert browser.get_cell(0)["execution_count"] == 3
+            assert batch_cleared.is_set()
+
+            worker = collaboration.extension.execution_service.workers[
+                (kernel_id, ("json", "notebook", file_id))
+            ]
+            execution = worker.execution
+            old_client = execution.client
+            await server.kernel_manager.restart_kernel(kernel_id, now=True)
+            assert (await execute([cell_request("first"), cell_request("second")], 4)).code == 200
+            with fail_after(10):
+                while browser.ycells[1]["execution_count"] != 2:
+                    await sleep(0.01)
+            assert browser.get_cell(0)["execution_count"] == 1
+            assert execution.client is not old_client
+            assert browser.get_cell(1)["outputs"] == [
+                {"output_type": "stream", "name": "stdout", "text": "100\n"}
+            ]
+
+            assert (await execute([cell_request("second")], 1)).code == 400
+            collaboration.extension.execution_sequence_timeout = 0.05
+            timed_out = await execute([cell_request("second")], 2, client_id="other-browser")
+            assert timed_out.code == 409
+            assert json.loads(timed_out.body) == {"error": "session_reset", "reason": "timeout"}
+            tasks.cancel_scope.cancel()
+    finally:
+        browser_socket.close()
+        with CancelScope(shield=True):
+            await server.kernel_manager.shutdown_all()
