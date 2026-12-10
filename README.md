@@ -1,8 +1,11 @@
 # Jupyter WebSocket Provider
 
-A Jupyter Server extension that sends the initial file contents to the browser
-and relays Yjs messages between clients over WebSocket. The browser creates the
-shared document.
+A Jupyter Server extension that implements real-time collaboration by relaying Yjs messages
+between clients over WebSocket. The whole system can work client-side, meaning that no shared
+document lives in the server, except when server-side notebook execution is enabled. In this case
+the server acts as a peer and can modify the shared notebook clients are connected to. Without
+server-side execution, clients are responsible for loading the document from disk, and
+synchronization happens through the server which merely handles traffic.
 
 ## Install from source
 
@@ -54,14 +57,23 @@ the room is active.
   a fresh room, **Save to original file** to replace the disk contents with
   your edits, or **Save As…** to keep your edits separately.
 - When the last client leaves an initialized JupyterLab room, its file ID
-  expires. The next open gets a new ID and starts from disk. A JupyterLab tab
-  reconnecting with the expired ID gets a session-expired dialog and must
-  reopen the document.
+  expires. The next open gets a new ID and starts from disk. A previously
+  synced tab reconnecting with the expired ID offers **Save As…** to recover
+  its local content, **Load from disk** to reopen the file, or **Close tab**.
 
 The relay also provides the global awareness room for collaboration presence.
 To rebuild the prebuilt frontend after editing its source, install the Python
 `jupyter-builder` package, run `npm install && npm run build`, then reinstall
 the Python package.
+
+## Server-side execution
+
+Install with `pip install 'jupyter-websocket-provider[execution]'` to enable
+`POST /api/kernels/{kernel_id}/execute`. The endpoint accepts a notebook room
+ID and an ordered list of cell IDs and source hashes. A successful response
+means the batch was queued. Outputs arrive over the existing collaboration
+connection. See [JEP #158](https://github.com/jupyter/enhancement-proposals/pull/158)
+for the request format and optional client sequencing.
 
 ## Tests
 
@@ -69,7 +81,7 @@ With pip 25.1 or newer, install the test dependencies and run pytest from the
 repository root.
 
 ```sh
-python -m pip install --group test -e .
+python -m pip install --group test -e '.[execution]'
 python -m pytest tests
 ```
 

@@ -5,8 +5,10 @@ from anyio import Event, create_task_group, current_time, sleep_forever, to_thre
 from jupyter_core.utils import ensure_async
 from jupyter_server.extension.application import ExtensionApp
 from jupyter_server.services.contents.filemanager import FileContentsManager
+from traitlets import Float
 from watchfiles import Change, awatch
 
+from .execution_api import ExecutionHandler, ExecutionService
 from .handlers import (
     CollaborationWebSocketHandler,
     DocumentSaveHandler,
@@ -25,9 +27,13 @@ MOVE_EVENT_GRACE = 1.0
 class WebSocketProviderExtension(ExtensionApp):
     name = "jupyter_websocket_provider"
     app_name = "Jupyter WebSocket Provider"
+    execution_sequence_timeout = Float(
+        10.0, min=0.0, config=True, help="Seconds to wait for a missing execution sequence."
+    )
 
     def initialize_handlers(self):
         self.rooms = {}
+        self.execution_service = ExecutionService(self)
         options = {"rooms": self.rooms}
         self.tasks_stopped = Event()
         settings = self.serverapp.web_app.settings
@@ -37,7 +43,22 @@ class WebSocketProviderExtension(ExtensionApp):
             (r"/api/collaboration/session/(.+)", DocumentSessionHandler, options),
             (r"/api/collaboration/room/(.+)", CollaborationWebSocketHandler, options),
             (r"/api/collaboration/save/(.+)", DocumentSaveHandler, options),
+            (r"/api/kernels/([^/]+)/execute", ExecutionHandler, {"service": self.execution_service}),
         ])
+
+    def notebook_execution(self, room_key: tuple[str, ...], kernel_id: str | None = None):
+        """Create an execution attachment for a reserved or active notebook room."""
+        from .execution import attach_execution
+        from .notebook_peer import NotebookPeer
+
+        room = self.rooms.get(room_key)
+        if room is None or room.path is None:
+            raise KeyError("Notebook room no longer exists")
+        server = self.serverapp
+        peer = NotebookPeer(
+            self.rooms, room_key, server.contents_manager, server.web_app.settings, self.log,
+        )
+        return attach_execution(server, peer, room.path, kernel_id)
 
     async def _start_jupyter_server_extension(self, serverapp):
         settings = serverapp.web_app.settings

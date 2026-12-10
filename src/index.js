@@ -13,9 +13,11 @@ const DOCUMENT_DELETED_CODE = 4409;
 const DOCUMENT_CHANGED_CODE = 4410;
 const DOCUMENT_DELETED_MESSAGE = 'This file was deleted. Use Save As to recover your changes.';
 const DOCUMENT_CHANGED_MESSAGE = 'This file changed on disk. Use the notice to load it or choose where to save your changes.';
+const SESSION_EXPIRED_MESSAGE = 'This collaboration session expired. Use the notice to save a copy or load from disk.';
 
 function withDocumentInitialization(model, Socket, onExpired, onRename, onExternalChange) {
   let hasDocument = false;
+  let hasSynced = false;
   let roomId;
 
   class InitializingSocket extends Socket {
@@ -26,12 +28,17 @@ function withDocumentInitialization(model, Socket, onExpired, onRename, onExtern
       this.addEventListener('close', event => {
         pendingInitialization = undefined;
         if (event.code === 1003) {
-          // Let docprovider show its expiration dialog before stopping retries.
-          queueMicrotask(onExpired);
+          if (hasSynced) {
+            // The default expiration dialog disposes the model, including local edits.
+            event.stopImmediatePropagation();
+            onExternalChange('session-expired');
+          } else {
+            queueMicrotask(onExpired);
+          }
         } else if (event.code === DOCUMENT_DELETED_CODE) {
-          onExternalChange(true);
+          onExternalChange('deleted');
         } else if (event.code === DOCUMENT_CHANGED_CODE) {
-          onExternalChange(false);
+          onExternalChange();
         }
       });
       // Apply the source before y-websocket processes the confirmation.
@@ -93,6 +100,7 @@ function withDocumentInitialization(model, Socket, onExpired, onRename, onExtern
     getRoomId: () => roomId,
     markSynced: () => {
       hasDocument = true;
+      hasSynced = true;
     }
   };
 }
@@ -105,7 +113,7 @@ class ContentsSavingProvider extends WebSocketProvider {
       serverSettings.WebSocket,
       () => this.dispose(),
       (path, publish) => this.onRoomRenamed(path, publish),
-      deleted => this.onExternalChange(deleted)
+      reason => this.onExternalChange(reason)
     );
     super({
       ...options,
@@ -187,14 +195,11 @@ class ContentsSavingProvider extends WebSocketProvider {
     }
   }
 
-  onExternalChange(deleted) {
+  onExternalChange(reason) {
     if (this.externalChangeStatus) {
       return;
     }
-    const change = { originalPath: this.savePath };
-    if (deleted) {
-      change.reason = 'deleted';
-    }
+    const change = { originalPath: this.savePath, reason };
     this.externalChangeStatus = change;
     this.options.model.dirty = true;
     this.externalChange.updateStatus(change);
@@ -227,10 +232,15 @@ class ContentsSavingProvider extends WebSocketProvider {
   }
 
   checkExternalChange() {
-    if (this.externalChangeStatus) {
-      throw new Error(this.externalChangeStatus.reason === 'deleted'
-        ? DOCUMENT_DELETED_MESSAGE
-        : DOCUMENT_CHANGED_MESSAGE);
+    switch (this.externalChangeStatus?.reason) {
+      case 'deleted':
+        throw new Error(DOCUMENT_DELETED_MESSAGE);
+      case 'session-expired':
+        throw new Error(SESSION_EXPIRED_MESSAGE);
+      default:
+        if (this.externalChangeStatus) {
+          throw new Error(DOCUMENT_CHANGED_MESSAGE);
+        }
     }
   }
 

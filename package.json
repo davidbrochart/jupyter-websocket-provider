@@ -8,7 +8,7 @@
     "build": "jupyter-builder build ."
   },
   "dependencies": {
-    "@jupyter/docprovider": "^5.1.0-alpha.2",
+    "@jupyter/docprovider": "^5.1.0-alpha.3",
     "@jupyterlab/coreutils": "^6.0.0",
     "@jupyterlab/docmanager": "^4.0.0",
     "@jupyterlab/services": "^7.0.0"

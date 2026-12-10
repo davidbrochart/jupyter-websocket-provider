@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -52,7 +53,7 @@ async def rename_rooms(
             displaced_key = find_room_key(rooms, key[:2], new_path)
             if displaced_key is not None:
                 displaced = rooms.pop(displaced_key)
-                for client in displaced.clients:
+                for client in tuple(displaced.clients):
                     client._close_stale_room()
             room.path = new_path
             publisher = next(iter(room.clients), None) if external else None
@@ -75,7 +76,6 @@ def retire_room(rooms: dict[tuple[str, ...], Room], key: tuple[str, ...], code: 
             room.initializer._close_on_load_error(404)
         else:
             room.initializer._close_stale_room()
-        room.initializer._finish_initialization()
     for client in tuple(room.clients):
         client.close(code, reason)
 
@@ -108,9 +108,9 @@ def retire_changed_rooms(rooms: dict[tuple[str, ...], Room], path: str, disk_has
                 retire_room(rooms, key, DOCUMENT_CHANGED_CODE, "This file changed on disk.")
 
 
-async def get_task_group(handler: JupyterHandler) -> TaskGroup:
-    await handler.settings["websocket_provider_tasks_ready"].wait()
-    group = handler.settings.get("websocket_provider_task_group")
+async def get_task_group(settings: dict) -> TaskGroup:
+    await settings["websocket_provider_tasks_ready"].wait()
+    group = settings.get("websocket_provider_task_group")
     if group is None or group.cancel_scope.cancel_called:
         raise HTTPError(503, "WebSocket provider is shutting down")
     return group
@@ -147,7 +147,7 @@ class DocumentSessionHandler(APIHandler):
         )
         if model["type"] != contents_type(file_type):
             raise HTTPError(400, "Unexpected document type")
-        group = await get_task_group(self)
+        group = await get_task_group(self.settings)
         key = find_room_key(self.rooms, (file_format, file_type), path)
         if key is None:
             key = (file_format, file_type, uuid4().hex)
@@ -173,11 +173,11 @@ class DocumentSessionHandler(APIHandler):
 
 @dataclass
 class Room:
-    clients: set[CollaborationWebSocketHandler] = field(default_factory=set)
+    clients: set[RoomConnection] = field(default_factory=set)
     join_lock: Lock = field(default_factory=Lock)
     joining: int = 0
     initialization_complete: Event | None = None
-    initializer: CollaborationWebSocketHandler | None = None
+    initializer: RoomConnection | None = None
     path: str | None = None
     disk_hash: str | None = None
     file_identity: tuple[int, int] | None = None
@@ -253,43 +253,39 @@ class DocumentSaveHandler(APIHandler):
             raise HTTPError(409, "The file has moved. Refresh the document path and retry the save.")
 
 
-class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
-    auth_resource = "contents"
-    max_message_size = 1024 * 1024 * 1024
+class RoomConnection:
+    """A participant in the room protocol with a transport supplied by its caller."""
 
-    def initialize(self, rooms: dict[tuple[str, ...], Room]):
+    def __init__(
+        self,
+        rooms: dict[tuple[str, ...], Room],
+        room_key: tuple[str, ...],
+        contents_manager,
+        settings: dict,
+        log,
+        send: Callable[[str | bytes], Awaitable[None]],
+        close: Callable[[int, str], None],
+    ):
         self.rooms = rooms
+        self.room_key = room_key
+        self.contents_manager = contents_manager
+        self.settings = settings
+        self.log = log
+        self.send = send
+        self._close_transport = close
         self.room: Room | None = None
         self.closed = False
         self.initializing: tuple[Room, Event] | None = None
         self.initialization_timeout: CancelScope | None = None
-        self.file_type = self.file_format = None
-        self.room_key: tuple[str, ...] | None = None
         self.initial_path: str | None = None
 
-    @ws_authenticated
-    @authorized
-    async def get(self, room_id: str):
-        if room_id == GLOBAL_AWARENESS_ROOM:
-            self.room_key = (room_id,)
-            return await WebSocketHandler.get(self, room_id)
-        parts = room_id.split(":", 2)
-        if len(parts) != 3 or (parts[0], contents_type(parts[1])) not in DOCUMENT_FORMATS:
-            raise HTTPError(400, "Invalid collaboration room ID")
-        self.file_format, self.file_type, file_id = parts
-        self.room_key = (self.file_format, self.file_type, file_id)
-        room = self.rooms.get(self.room_key)
-        if room is None:
-            return await WebSocketHandler.get(self, room_id)
-        path = await check_path(self, room.path)
-        await WebSocketHandler.get(self, path)
+    def close(self, code: int, reason: str):
+        if not self.closed:
+            self.on_close()
+            self._close_transport(code, reason)
 
-    async def open(self, path: str):
-        super().open(path)
+    async def open(self):
         key = self.room_key
-        if key is None:
-            self._close_stale_room()
-            return
         if key == (GLOBAL_AWARENESS_ROOM,):
             room = self.rooms.setdefault(key, Room())
         else:
@@ -308,11 +304,11 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
                     self._close_stale_room()
                     return
                 if self.room_key == (GLOBAL_AWARENESS_ROOM,):
-                    await self.write_message(EMPTY_SYNC_REPLY, binary=True)
+                    await self.send(EMPTY_SYNC_REPLY)
                 elif not room.clients:
                     self.initial_path = room.path
                     message = await self._initial_message(room, self.initial_path)
-                    group = await get_task_group(self)
+                    group = await get_task_group(self.settings)
                     if self.closed:
                         return
                     if self.rooms.get(key) is not room:
@@ -325,20 +321,18 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
                     group.start_soon(
                         self._on_initialization_timeout, self.initialization_timeout
                     )
-                    await self.write_message(message)
+                    await self.send(message)
                     return
                 if not self.closed:
                     room.clients.add(self)
                     self.room = room
-        except (WebSocketClosedError, StreamClosedError):
-            self.close()
-            self._finish_initialization()
+        except ConnectionError:
+            self.close(1000, "")
         except HTTPError as error:
             self._close_on_load_error(error.status_code)
         except Exception:
-            self.log.exception("Failed to initialize shared document %r", path)
+            self.log.exception("Failed to initialize shared document %r", room.path)
             self._close_on_load_error(500)
-            self._finish_initialization()
         finally:
             room.joining -= 1
             self._remove_empty_room(room)
@@ -348,7 +342,7 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
         async with disk_lock(self.settings, path):
             model = await ensure_async(
                 manager.get(
-                    path, content=True, type=contents_type(self.file_type), format=self.file_format,
+                    path, content=True, type=contents_type(self.room_key[1]), format=self.room_key[0],
                     require_hash=isinstance(manager, FileContentsManager),
                 )
             )
@@ -380,7 +374,6 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
         with scope:
             await sleep(INITIALIZATION_TIMEOUT)
             self._close_on_load_error(500)
-            self._finish_initialization()
 
     def _cancel_initialization_timeout(self):
         if self.initialization_timeout is not None:
@@ -404,19 +397,16 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
                 room, _ = self.initializing
                 if self.rooms.get(self.room_key) is not room:
                     self._close_stale_room()
-                    self._finish_initialization()
                     return
                 room.started = True
                 room.clients.add(self)
                 self.room = room
                 try:
-                    await self.write_message(EMPTY_SYNC_REPLY, binary=True)
+                    await self.send(EMPTY_SYNC_REPLY)
                     if room.path != self.initial_path:
                         await self._send_rename(room.path, publish=True)
-                except (WebSocketClosedError, StreamClosedError):
-                    self.close()
-                    room.clients.discard(self)
-                    self.room = None
+                except ConnectionError:
+                    self.close(1000, "")
                 finally:
                     self._finish_initialization()
             return
@@ -427,15 +417,15 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
         ):
             return
         async with create_task_group() as tasks:
-            for client in self.room.clients:
+            for client in tuple(self.room.clients):
                 if client is not self:
                     tasks.start_soon(client._relay, message)
 
     async def _relay(self, message: str | bytes):
         try:
-            await self.write_message(message, binary=isinstance(message, bytes))
-        except (WebSocketClosedError, StreamClosedError):
-            self.close()
+            await self.send(message)
+        except ConnectionError:
+            self.close(1000, "")
 
     async def _send_rename(self, path: str, publish: bool = False):
         message = {"type": "rename", "path": path}
@@ -446,8 +436,6 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
     def on_close(self):
         self.closed = True
         self._finish_initialization()
-        if self.ping_callback is not None:
-            self.ping_callback.stop()
         if self.room is not None:
             self.room.clients.discard(self)
             self._remove_empty_room(self.room)
@@ -455,10 +443,65 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
 
     def _remove_empty_room(self, room: Room):
         key = self.room_key
-        if key is None or self.rooms.get(key) is not room or room.clients:
+        if self.rooms.get(key) is not room or room.clients:
             return
         if room.started or (not room.joining and room.initialization_complete is None):
             del self.rooms[key]
+
+    def _close_on_load_error(self, status: int):
+        code = {400: 4400, 404: 4404}.get(status, 4500)
+        self.close(code, "Cannot load document")
+
+
+class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHandler):
+    auth_resource = "contents"
+    max_message_size = 1024 * 1024 * 1024
+
+    def initialize(self, rooms: dict[tuple[str, ...], Room]):
+        self.rooms = rooms
+        self.room_key: tuple[str, ...] | None = None
+        self.connection: RoomConnection | None = None
+
+    @ws_authenticated
+    @authorized
+    async def get(self, room_id: str):
+        if room_id == GLOBAL_AWARENESS_ROOM:
+            self.room_key = (room_id,)
+            return await WebSocketHandler.get(self, room_id)
+        parts = room_id.split(":", 2)
+        if len(parts) != 3 or (parts[0], contents_type(parts[1])) not in DOCUMENT_FORMATS:
+            raise HTTPError(400, "Invalid collaboration room ID")
+        self.room_key = tuple(parts)
+        room = self.rooms.get(self.room_key)
+        if room is None:
+            return await WebSocketHandler.get(self, room_id)
+        path = await check_path(self, room.path)
+        await WebSocketHandler.get(self, path)
+
+    async def open(self, path: str):
+        super().open(path)
+        assert self.room_key is not None
+        self.connection = RoomConnection(
+            self.rooms, self.room_key, self.contents_manager, self.settings, self.log,
+            self._send_message, self.close,
+        )
+        await self.connection.open()
+
+    async def _send_message(self, message: str | bytes):
+        try:
+            await self.write_message(message, binary=isinstance(message, bytes))
+        except (WebSocketClosedError, StreamClosedError) as error:
+            raise ConnectionError("WebSocket closed") from error
+
+    async def on_message(self, message: str | bytes):
+        if self.connection is not None:
+            await self.connection.on_message(message)
+
+    def on_close(self):
+        if self.ping_callback is not None:
+            self.ping_callback.stop()
+        if self.connection is not None:
+            self.connection.on_close()
 
     @property
     def ping_interval(self):
@@ -469,9 +512,5 @@ class CollaborationWebSocketHandler(WebSocketMixin, WebSocketHandler, JupyterHan
         super().on_pong(data)
         # y-websocket needs a data frame to keep an idle connection open.
         # An awareness message with zero entries leaves client state intact.
-        if self.room is not None:
-            await self._relay(b"\x01\x01\x00")
-
-    def _close_on_load_error(self, status: int):
-        code = {400: 4400, 404: 4404}.get(status, 4500)
-        self.close(code, "Cannot load document")
+        if self.connection is not None and self.connection.room is not None:
+            await self.connection._relay(b"\x01\x01\x00")
